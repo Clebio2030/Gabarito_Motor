@@ -33,6 +33,14 @@ function getHeaders() {
  * Extrai o tempo de espera em ms a partir da resposta de erro.
  * Usa retry_after do body (Cloudflare) ou o padrão RETRY_DELAY_MS.
  */
+/**
+ * Causa legível de um erro sem resposta HTTP. O axios devolve `message: "Error"`
+ * quando a conexão é recusada em IPv6 e IPv4 (AggregateError); o `code` diz o que houve.
+ */
+function causaDeRede(err) {
+  return [err.code, err.message].filter((m) => m && m !== 'Error').join(' — ') || 'erro de rede';
+}
+
 function resolverEspera(err) {
   const retryAfterSeg = err.response?.data?.retry_after;
   if (retryAfterSeg && typeof retryAfterSeg === 'number') {
@@ -61,7 +69,13 @@ function resolverEspera(err) {
  * (sync_state.json). A API escalona a frota trocando o token por grupo de CNPJs.
  * API antiga / campo ausente → null, nada muda.
  *
- * @returns {Promise<Array<{ cnpj: string, orcamentosEnabled: boolean, faturamentoMunicipioEnabled: boolean, auditoriaProdutosEnabled: boolean, resyncToken: string|null }>>}
+ * Sem conexão (erro de rede, timeout ou 5xx depois das tentativas) → `null`: o
+ * ciclo trata como falho e agenda uma nova tentativa (ver runMotor).
+ * Recusa da API (4xx: 401 token inválido, 403 grupo suspenso/cancelado/trial
+ * encerrado) → `[]`, como "sem CNPJ ativo": é resposta final, não falta de
+ * conexão, e repetir a cada 15 min só geraria chamada sem proveito.
+ *
+ * @returns {Promise<Array<{ cnpj: string, orcamentosEnabled: boolean, faturamentoMunicipioEnabled: boolean, auditoriaProdutosEnabled: boolean, resyncToken: string|null }>|null>}
  */
 async function buscarEmpresasAtivas() {
   const url = process.env.GABARITO_COMPANIES_URL ||
@@ -94,22 +108,28 @@ async function buscarEmpresasAtivas() {
 
       if (isServerError && tentativa < RETRY_ATTEMPTS) {
         const espera = resolverEspera(err);
-        logWarn(`[Gabarito] GET /companies retornou ${status || 'timeout'}. Tentativa ${tentativa}/${RETRY_ATTEMPTS}. Aguardando ${espera / 1000}s...`);
+        logWarn(`[Gabarito] GET /companies retornou ${status || causaDeRede(err)}. Tentativa ${tentativa}/${RETRY_ATTEMPTS}. Aguardando ${espera / 1000}s...`);
         await sleep(espera);
         continue;
       }
 
-      const detalhe = err.response ? `HTTP ${status}: ${JSON.stringify(err.response.data)}` : err.message;
+      if (!isServerError) {
+        logError(`[Gabarito] API recusou o GET /companies (HTTP ${status}: ${JSON.stringify(err.response.data)}) — resposta final, sem nova tentativa.`);
+        return [];
+      }
+
+      const detalhe = err.response ? `HTTP ${status}: ${JSON.stringify(err.response.data)}` : `sem conexão com a API (${causaDeRede(err)})`;
       logError(`[Gabarito] Falha definitiva no GET /companies (tentativa ${tentativa}/${RETRY_ATTEMPTS}): ${detalhe}`);
-      return [];
+      return null;
     }
   }
-  return [];
+  return null;
 }
 
-/** Só os CNPJs ativos (sem os toggles). */
+/** Só os CNPJs ativos (sem os toggles). `null` = sem conexão, como em buscarEmpresasAtivas. */
 async function buscarCnpjsAtivos() {
-  return (await buscarEmpresasAtivas()).map((e) => e.cnpj);
+  const empresas = await buscarEmpresasAtivas();
+  return empresas ? empresas.map((e) => e.cnpj) : null;
 }
 
 // ─── Enviar payload com retry ─────────────────────────────────────────────────

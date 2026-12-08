@@ -21,7 +21,6 @@ FB_CHARSET=WIN1252
 GABARITO_TOKEN=
 GABARITO_API_URL=https://gabarito.csdigitalz.com.br/api/v1/sync
 GABARITO_COMPANIES_URL=https://gabarito.csdigitalz.com.br/api/v1/companies
-GABARITO_VERSION=1.0.0
 GABARITO_RUN_ON_START=true
 # CRON_MODE: test = roda todo minuto | prod = roda 1x/hora das 08h-22h
 GABARITO_CRON_MODE=prod

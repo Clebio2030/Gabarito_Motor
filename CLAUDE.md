@@ -34,7 +34,8 @@ Contexto da entrega íntegra do `/sync` (staging + swap):
 
 - Código muda na frota via **release no GitHub** (`Clebio2030/Gabarito_Motor`,
   `releases/latest`); os clientes puxam pelo updater (08h/19h). Convenção: commit
-  `chore(release): vX.Y.Z` bumpa `updater/version.json`.
+  `chore(release): vX.Y.Z` bumpa `updater/version.json` **e** `backend/package.json` (+ lock) —
+  o `sourceVersion` do `/sync` vem do `package.json` (`versao.test.js` confere).
 - Ativação de comportamento por-cliente = **toggle server-side na API**, não `.env`.
 
 ## Ao trabalhar aqui

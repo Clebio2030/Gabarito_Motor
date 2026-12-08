@@ -54,6 +54,10 @@ quem roda o quê. É o sintoma clássico do item 1.
 `updater/version.json.currentVersion` ou o `package.json`), não de uma env digitada. Aí
 o `sourceVersion` no payload é sempre verdadeiro, sem manutenção manual.
 
+**Feito na v1.14.1:** `sourceVersion` = `backend/package.json` (chega pela release; o
+`GABARITO_VERSION` do `.env` não é mais lido). O commit `chore(release): vX.Y.Z` sobe
+`backend/package.json` junto com `updater/version.json` — `versao.test.js` falha se divergirem.
+
 ## 4. Nunca confie só no `200` — verifique a entrega fim-a-fim
 
 **Por quê:** um `200 OK` prova "recebi", não "gravei inteiro". O bug do FAROL (contas a

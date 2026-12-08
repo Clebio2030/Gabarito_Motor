@@ -12,6 +12,9 @@
 //
 // Cron: minuto 0 de cada hora, das 08h as 22h.
 // Roda imediatamente se GABARITO_RUN_ON_START=true.
+// Ciclo falho (sem conexão com a API / lote não entregue) agenda UMA nova
+// tentativa ~15–20 min depois, sem esperar a próxima hora cheia — ver
+// proximaTentativa().
 
 require('dotenv').config({ path: require('path').join(__dirname, '..', '..', '.env') });
 
@@ -24,6 +27,11 @@ const { checkStateChanged, getLastSyncedAt, updateState, getFullSyncedResources,
 const { runDatabaseMigrations } = require('./migrations');
 
 const CHUNK_SIZE = 5000;
+
+// `sourceVersion` do payload = versão real do código (backend/package.json, que
+// chega pela release). O GABARITO_VERSION do .env é preservado no update e ficou
+// parado em 1.0.0 na frota — não é mais lido. Ver docs/motor-boas-praticas.md §3.
+const SOURCE_VERSION = require('../../package.json').version;
 
 // Fase 1 (entrega íntegra): cada recurso STAGINGÁVEL leva `expectedTotal`+
 // `snapshotId` no payload; o Motor faz fail-fast + valida a contagem `persisted`
@@ -70,7 +78,27 @@ function recursosComJanela(ligados = new Set()) {
   return WINDOWED_RESOURCES.filter(r => !RECURSOS_COM_TOGGLE.includes(r) || ligados.has(r));
 }
 
+// Janela do cron de produção ('0 8-22 * * *').
+const CRON_PRIMEIRA_HORA = 8;
+const CRON_ULTIMA_HORA   = 22;
+
+// Nova tentativa depois de um ciclo FALHO. Sem ela, a próxima chance era sempre
+// a próxima hora cheia: em 03/12 (Constroi Bem) a internet voltou às 17:09 e caiu
+// de novo antes das 18:00 — o ciclo das 17h já tinha desistido e o das 18h não
+// achou conexão. A tentativa só repete o ciclo normal (o hash decide o que vai).
+// Segue de madrugada (o resumo do dia anterior sai às 07:00; em 04/12 a internet
+// da Constroi Bem voltou à 00:25) e para às 07:50, quando o ciclo das 08h assume.
+// Default no código; escape hatch: GABARITO_RETENTATIVA_MIN=0 desliga.
+const RETENTATIVA_MIN            = parseInt(process.env.GABARITO_RETENTATIVA_MIN || '15', 10);
+const RETENTATIVA_JITTER_MIN     = 5;   // sorteio 0–5 min: espalha a volta da frota
+const RETENTATIVA_FOLGA_CRON_MIN = 10;  // hora cheia a menos disso do sorteio → o cron cobre
+
+const MOTIVO_SEM_API    = 'sem conexão com a API';
+const MOTIVO_ENVIO_LOTE = 'falha no envio de lotes';
+
 let isMotorRunning = false;
+let timerRetentativa = null;  // no máximo UMA nova tentativa pendente
+let falhaPendente    = null;  // { motivo, desde, ciclos } — cadeia de ciclos falhos ainda não recuperada
 
 /**
  * Envia UM recurso (ex.: contasPagar) como seu próprio stream de lotes, com
@@ -200,7 +228,7 @@ async function sincronizarAuditoriaProdutos(cnpj, dataReferencia, opts = {}) {
   const { forcar = false, sendFn = enviarSync, extratores = EXTRATORES_AUDITORIA } = opts;
   const baseMeta = {
     dataReferencia,
-    sourceVersion: process.env.GABARITO_VERSION || '1.0.0',
+    sourceVersion: SOURCE_VERSION,
     syncMode: 'full'
   };
   const resultado = { enviados: [], inalterados: [], falhas: [] };
@@ -239,6 +267,9 @@ async function runMotor() {
     return;
   }
   isMotorRunning = true;
+  // Todo ciclo que começa (cron, boot ou a própria tentativa) substitui a
+  // tentativa pendente: ele mesmo decide no fim se precisa de outra.
+  cancelarRetentativa();
 
   const inicio = Date.now();
   const dataReferencia = hojeFormatado();
@@ -250,9 +281,18 @@ async function runMotor() {
   let processados = 0;
   let ignorados   = 0;
   let semDados    = 0;
+  let motivoFalha    = null;   // ciclo falho → nova tentativa (ver encerrarCiclo)
+  let erroInesperado = false;
 
   try {
     const empresasAtivas   = await buscarEmpresasAtivas();
+    // null = sem conexão (rede, timeout, 5xx); [] = API respondeu sem CNPJ ativo
+    // ou recusou com 4xx — resposta final, sem nova tentativa (ver sender).
+    if (empresasAtivas === null) {
+      motivoFalha = MOTIVO_SEM_API;
+      logWarn('[Gabarito] Sem conexão com a API (GET /companies falhou). Ciclo encerrado sem envio.');
+      return;
+    }
     const cnpjsAtivos      = empresasAtivas.map(e => e.cnpj);
     const orcamentosOnPara = new Set(empresasAtivas.filter(e => e.orcamentosEnabled).map(e => e.cnpj));
     const municipioOnPara  = new Set(empresasAtivas.filter(e => e.faturamentoMunicipioEnabled).map(e => e.cnpj));
@@ -264,7 +304,6 @@ async function runMotor() {
 
     if (!cnpjsAtivos.length) {
       logWarn('[Gabarito] Nenhum CNPJ ativo retornado pela API. Ciclo encerrado.');
-      agendarProximoCiclo();
       return;
     }
 
@@ -308,7 +347,8 @@ async function runMotor() {
           logInfo(`[Gabarito] CNPJ ${cnpj}: full sync concluído — hash salvo.`);
           processados++;
         } else {
-          const motivo = !r.todosSucesso ? 'falha no envio de lotes' : 'erro na extração da Curva ABC (algum ano falhou)';
+          const motivo = !r.todosSucesso ? MOTIVO_ENVIO_LOTE : 'erro na extração da Curva ABC (algum ano falhou)';
+          if (!r.todosSucesso) motivoFalha = MOTIVO_ENVIO_LOTE;
           logWarn(`[Gabarito] CNPJ ${cnpj}: hash NÃO salvo (${motivo}). Próximo ciclo reenviará tudo.`);
         }
         continue;
@@ -374,7 +414,7 @@ async function runMotor() {
         semDados++;
         await enviarSync({
           dataReferencia,
-          sourceVersion: process.env.GABARITO_VERSION || '1.0.0',
+          sourceVersion: SOURCE_VERSION,
           syncMode: modoSync,
           desde,
           chunkInfo: { atual: 1, total: 1 },
@@ -385,7 +425,7 @@ async function runMotor() {
         // payload legado acima porque precisa ser 1 recurso × 1 CNPJ por POST.
         await enviarRecurso(
           cnpj,
-          metaProjecaoPagamento({ dataReferencia, sourceVersion: process.env.GABARITO_VERSION || '1.0.0' }, projecaoDesde),
+          metaProjecaoPagamento({ dataReferencia, sourceVersion: SOURCE_VERSION }, projecaoDesde),
           'projecaoPagamento', [], enviarSync, { enviarVazio: projecaoCompleta }
         );
         // Sem histórico a carregar (janela de 3 anos veio vazia) — marca os
@@ -437,7 +477,7 @@ async function runMotor() {
       // então recurso em carga histórica leva `desde` de 3 anos.
       const baseMeta = {
         dataReferencia,
-        sourceVersion: process.env.GABARITO_VERSION || '1.0.0',
+        sourceVersion: SOURCE_VERSION,
         syncMode: modoSync
       };
 
@@ -503,7 +543,8 @@ async function runMotor() {
         }
         logInfo(`[Gabarito] CNPJ ${cnpj}: hash salvo — próximo ciclo detectará apenas mudanças.`);
       } else {
-        const motivo = !todosSucesso ? 'falha no envio de lotes' : 'erro na extração da Curva ABC (algum ano falhou)';
+        const motivo = !todosSucesso ? MOTIVO_ENVIO_LOTE : 'erro na extração da Curva ABC (algum ano falhou)';
+        if (!todosSucesso) motivoFalha = MOTIVO_ENVIO_LOTE;
         logWarn(`[Gabarito] CNPJ ${cnpj}: hash NÃO salvo (${motivo}). Próximo ciclo reenviará tudo.`);
       }
 
@@ -522,15 +563,15 @@ async function runMotor() {
     }
 
   } catch (err) {
+    erroInesperado = true;
     logError('[Gabarito] Erro inesperado no ciclo do motor:', err);
   } finally {
     isMotorRunning = false;
+    // No finally para valer também nas saídas antecipadas (sem conexão / sem CNPJ).
+    const duracao = Date.now() - inicio;
+    logInfo(`[Gabarito] Sync concluido: processados=${processados}, semDados=${semDados}, ignorados=${ignorados}, duracao=${duracao}ms`);
+    encerrarCiclo(motivoFalha, erroInesperado);
   }
-
-  const duracao = Date.now() - inicio;
-  logInfo(`[Gabarito] Sync concluido: processados=${processados}, semDados=${semDados}, ignorados=${ignorados}, duracao=${duracao}ms`);
-
-  agendarProximoCiclo();
 }
 
 // ── Full Sync (streaming) ──────────────────────────────────────────────────────
@@ -550,7 +591,7 @@ async function runMotor() {
  * @returns {Promise<{todosSucesso: boolean, completo: boolean, orcamentosEnviado: boolean, faturamentoMunicipioEnviado: boolean}>}
  */
 async function runFullSync(cnpj, idEmpresa, desde, dataReferencia, anoCorrente, orcamentosOn = false, municipioOn = false) {
-  const sourceVersion = process.env.GABARITO_VERSION || '1.0.0';
+  const sourceVersion = SOURCE_VERSION;
   let todosSucesso = true;
   let completo     = true;
 
@@ -718,8 +759,105 @@ function precisaResync(token, aplicado) {
   return !!token && token !== aplicado;
 }
 
-function agendarProximoCiclo() {
-  logInfo('[Gabarito] Proximo ciclo em 60 minutos (se dentro da janela 08h-22h).');
+// ── Nova tentativa após ciclo falho ──────────────────────────────────────────
+
+/**
+ * Próximo disparo do cron de produção estritamente depois de `agora`: a próxima
+ * hora cheia entre 08h e 22h (fora disso, 08:00 do dia seguinte ou do mesmo dia).
+ * @param {Date} agora
+ * @returns {Date}
+ */
+function proximoDisparoCron(agora) {
+  const d = new Date(agora);
+  d.setMinutes(0, 0, 0);
+  d.setHours(d.getHours() + 1);
+  if (d.getHours() < CRON_PRIMEIRA_HORA) {
+    d.setHours(CRON_PRIMEIRA_HORA);
+  } else if (d.getHours() > CRON_ULTIMA_HORA) {
+    d.setDate(d.getDate() + 1);
+    d.setHours(CRON_PRIMEIRA_HORA);
+  }
+  return d;
+}
+
+/**
+ * Quando repetir um ciclo — função pura (o chamador passa o relógio e o sorteio).
+ *
+ * Alvo = agora + intervaloMin + sorteio × 5 min (jitter: a frota não volta toda
+ * junta se a falha for da API). Vale a qualquer hora, inclusive de madrugada e no
+ * boot sem conexão. Sem tentativa (null) quando:
+ *  - o ciclo não falhou, ou a retentativa está desligada (intervaloMin <= 0);
+ *  - a próxima hora cheia do cron cai a menos de 10 min depois do alvo (ou antes
+ *    dele): o cron já cobre, e um ciclo extra colado nele só gastaria API. De
+ *    madrugada a próxima hora cheia é 08:00 — por isso a cadeia para às 07:50.
+ *
+ * @param {Date}    agora
+ * @param {boolean} falhou
+ * @param {number}  sorteio       0 ≤ sorteio < 1 (Math.random())
+ * @param {number}  intervaloMin  default GABARITO_RETENTATIVA_MIN (15)
+ * @returns {Date|null}
+ */
+function proximaTentativa(agora, falhou, sorteio, intervaloMin = RETENTATIVA_MIN) {
+  if (!falhou || !(intervaloMin > 0)) return null;
+
+  const jitterMs = Math.min(Math.max(sorteio, 0), 1) * RETENTATIVA_JITTER_MIN * 60_000;
+  const alvo = new Date(agora.getTime() + intervaloMin * 60_000 + jitterMs);
+
+  const folgaCronMs = proximoDisparoCron(agora).getTime() - alvo.getTime();
+  if (folgaCronMs < RETENTATIVA_FOLGA_CRON_MIN * 60_000) return null;
+
+  return alvo;
+}
+
+function cancelarRetentativa() {
+  if (timerRetentativa) {
+    clearTimeout(timerRetentativa);
+    timerRetentativa = null;
+  }
+}
+
+/** HH:MM local; com DD/MM na frente quando não é o dia de `ref`. */
+function horario(d, ref = new Date()) {
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  if (d.toDateString() === ref.toDateString()) return hm;
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')} ${hm}`;
+}
+
+/**
+ * Fim de ciclo. Falho → agenda UMA nova tentativa (proximaTentativa). Bom → fecha a
+ * cadeia de recuperação. Erro inesperado (bug, Firebird) não agenda nada — repetir
+ * não conserta — e também não conta como recuperação.
+ * @param {string|null} motivoFalha
+ * @param {boolean}     erroInesperado
+ */
+function encerrarCiclo(motivoFalha, erroInesperado) {
+  const agora = new Date();
+
+  if (motivoFalha) {
+    falhaPendente = falhaPendente
+      ? { ...falhaPendente, ciclos: falhaPendente.ciclos + 1 }
+      : { motivo: motivoFalha, desde: agora, ciclos: 1 };
+
+    cancelarRetentativa();
+    const alvo = proximaTentativa(agora, true, Math.random());
+    if (alvo) {
+      timerRetentativa = setTimeout(() => {
+        timerRetentativa = null;
+        logInfo('[Gabarito] Nova tentativa disparada (ciclo anterior falhou).');
+        runMotor();
+      }, alvo.getTime() - agora.getTime());
+      logWarn(`[Gabarito] Ciclo falhou (${motivoFalha}). Nova tentativa às ${horario(alvo, agora)}.`);
+    } else if (!(RETENTATIVA_MIN > 0)) {
+      logWarn(`[Gabarito] Ciclo falhou (${motivoFalha}). Nova tentativa desligada (GABARITO_RETENTATIVA_MIN=${process.env.GABARITO_RETENTATIVA_MIN}); próximo ciclo pelo cron às ${horario(proximoDisparoCron(agora), agora)}.`);
+    } else {
+      logWarn(`[Gabarito] Ciclo falhou (${motivoFalha}). Sem tentativa extra; próximo ciclo pelo cron às ${horario(proximoDisparoCron(agora), agora)}.`);
+    }
+    return;
+  }
+
+  if (erroInesperado || !falhaPendente) return;
+  logInfo(`[Gabarito] Ciclo de recuperação concluído — ${falhaPendente.ciclos} ciclo(s) falho(s) desde ${horario(falhaPendente.desde, agora)} (${falhaPendente.motivo}).`);
+  falhaPendente = null;
 }
 
 // ── Bootstrap ───────────────────────────────────────────────────────────────────
@@ -728,7 +866,7 @@ function agendarProximoCiclo() {
 if (process.env.GABARITO_DISABLE_BOOTSTRAP !== 'true') {
   const CRON_EXPR = process.env.GABARITO_CRON_MODE === 'test'
     ? '* * * * *'
-    : '0 8-22 * * *';
+    : `0 ${CRON_PRIMEIRA_HORA}-${CRON_ULTIMA_HORA} * * *`;
 
   cron.schedule(CRON_EXPR, () => {
     logInfo(`[Gabarito] Cron disparado (${CRON_EXPR}).`);
@@ -748,4 +886,4 @@ if (process.env.GABARITO_DISABLE_BOOTSTRAP !== 'true') {
   });
 }
 
-module.exports = { enviarRecurso, recursosComJanela, precisaResync, sincronizarAuditoriaProdutos };
+module.exports = { enviarRecurso, recursosComJanela, precisaResync, sincronizarAuditoriaProdutos, proximaTentativa, proximoDisparoCron, runMotor };

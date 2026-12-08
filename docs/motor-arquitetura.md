@@ -31,9 +31,9 @@ Tudo em `backend/src/`:
 
 | Arquivo | Papel |
 |---|---|
-| `gabarito-motor/index.js` | Orquestrador. Cron (08h–22h/hora), ciclo por CNPJ, hash-dedup, envio por recurso, bootstrap. |
+| `gabarito-motor/index.js` | Orquestrador. Cron (08h–22h/hora) + nova tentativa após ciclo falho, ciclo por CNPJ, hash-dedup, envio por recurso, bootstrap. |
 | `gabarito-motor/extractor.js` | Extração das views Firebird (`GABARITO_*`) + decode WIN1252 dos textos. |
-| `gabarito-motor/sender.js` | HTTP client: `GET /companies`, `POST /sync` com retry (5×, respeita `retry_after`). |
+| `gabarito-motor/sender.js` | HTTP client: `GET /companies` (sem conexão — rede, timeout, 5xx → `null`; sem CNPJ ativo ou recusa 4xx → `[]`), `POST /sync` com retry (5×, respeita `retry_after`). |
 | `gabarito-motor/firebird.js` | Pool de conexões Firebird (`FB_POOL_SIZE`), timeout por query. |
 | `gabarito-motor/syncState.js` | Estado por CNPJ em `sync_state.json`: hash (dedup) + watermark de carga histórica (`fullSyncedResources`) + hash por snapshot independente (`snapshotHashes`, auditoria de produtos). |
 | `gabarito-motor/migrations.js` | `runDatabaseMigrations()` — aplica/atualiza as views (`CREATE OR ALTER VIEW`). |
@@ -66,10 +66,11 @@ Tudo em `backend/src/`:
 | `GABARITO_TOKEN` | — (obrigatório) | token de integração (identifica o cliente/grupo) |
 | `GABARITO_API_URL` | `…/api/v1/sync` | endpoint do sync |
 | `GABARITO_COMPANIES_URL` | `…/api/v1/companies` | lista de CNPJs ativos |
-| `GABARITO_VERSION` | `1.0.0` | `sourceVersion` no payload (rótulo). **Hoje fica estagnado — ver boas práticas.** |
+| `GABARITO_VERSION` | — | **Não é mais lido** (desde v1.14.1): estava parado em `1.0.0` na frota. O `sourceVersion` do payload vem de `backend/package.json`, que a release sobe. |
 | `GABARITO_RUN_ON_START` | `true` | roda um ciclo no boot |
 | `GABARITO_CRON_MODE` | `prod` | `prod` = 08h–22h/hora; `test` = todo minuto |
 | `GABARITO_HTTP_TIMEOUT` | `120000` | timeout do POST /sync (ms) |
+| `GABARITO_RETENTATIVA_MIN` | **`15`** (no código) | minutos até a nova tentativa após ciclo falho (+ sorteio 0–5 min). Escape hatch: `=0` desliga. Não é config de frota. |
 | `GABARITO_EXPECTED_TOTAL` | **on** (`!== 'false'`) | Fase 1 entrega íntegra: manda `expectedTotal`+`snapshotId`. Escape hatch: `=false`. |
 | `GABARITO_DISABLE_BOOTSTRAP` | — | `true` pula cron/migrations (só testes) |
 | `GABARITO_STATE_FILE` | `../../sync_state.json` | caminho do estado (testável) |
@@ -118,6 +119,22 @@ Tudo em `backend/src/`:
    lotes (`CHUNK_SIZE=5000`) com `chunkInfo` honesto. Com a entrega íntegra ligada,
    leva `expectedTotal`+`snapshotId` (ver [spec-entrega-integra-fluxo-caixa.md](./spec-entrega-integra-fluxo-caixa.md)).
 6. Sucesso em tudo → salva o hash (próximo ciclo detecta só mudanças).
+7. **Ciclo falho → nova tentativa** (`proximaTentativa()` em `index.js`). Falho = `GET /companies`
+   sem conexão (`null`: erro de rede, timeout ou 5xx) **ou** algum CNPJ com hash não salvo por
+   falha no envio de lotes. "Dados inalterados", recusa 4xx da API (401 token inválido, 403 grupo
+   suspenso/cancelado/trial encerrado), extração falha e erro inesperado **não** contam.
+   - Agenda **um único** timer para daqui a 15 min + sorteio 0–5 min; todo ciclo que começa
+     (cron, boot, tentativa) cancela o pendente e decide de novo no fim.
+   - Não agenda se a próxima hora cheia do cron cair a menos de 10 min do horário sorteado
+     (ou antes dele). Vale **também de madrugada** (o resumo do dia anterior sai às 07:00) e no
+     boot sem conexão; a cadeia para às 07:50, quando o ciclo das 08h assume.
+   - A tentativa é o mesmo `runMotor()` (hash decide o que vai; `isMotorRunning` impede dois
+     ciclos juntos). Sem internet, morre na máquina sem tocar a API.
+   - **Não remover o `GET /companies` do início do ciclo:** a API usa a chamada como sinal de
+     vida do Motor (`tenants.motor_last_seen_at`) para o aviso de dado desatualizado.
+   - Log: `Ciclo falhou (sem conexão com a API). Nova tentativa às HH:MM.` /
+     `Sem tentativa extra; próximo ciclo pelo cron às HH:MM.` e, no primeiro ciclo bom depois
+     de uma falha, `Ciclo de recuperação concluído — N ciclo(s) falho(s) desde HH:MM (motivo).`
 
 ## Contrato com a API
 
