@@ -9,8 +9,10 @@
 //      - Execuções seguintes: janela de 3 meses (início de 3 meses atrás)
 //        para capturar novos registros e retroativos recentes
 //   4. Envia via POST /sync se houver mudança (hash-based dedup)
+// Antes do passo 3, as VENDAS DE HOJE vão primeiro (enviarVendasDeHoje).
 //
-// Cron: minuto 0 de cada hora, das 08h as 22h.
+// Agendador (agendador.js, não o node-cron): ciclo no minuto 0 de cada hora, das
+// 08h às 22h, e rodadas leves (só vendas de hoje) depois do fechamento.
 // Roda imediatamente se GABARITO_RUN_ON_START=true.
 // Ciclo falho (sem conexão com a API / lote não entregue) agenda UMA nova
 // tentativa ~15–20 min depois, sem esperar a próxima hora cheia — ver
@@ -18,10 +20,10 @@
 
 require('dotenv').config({ path: require('path').join(__dirname, '..', '..', '.env') });
 
-const cron = require('node-cron');
 const crypto = require('crypto');
 const { logInfo, logWarn, logError } = require('../logger');
-const { buscarEmpresasAtivas, enviarSync } = require('./sender');
+const { buscarEmpresasAtivas, enviarSync, RAPIDO_GET, RAPIDO_POST } = require('./sender');
+const { criarAgendador, lerHorarios, RODADAS_LEVES_PADRAO } = require('./agendador');
 const { mapearCnpjsParaIdEmpresa, extrairFaturamentoMensal, extrairContasPagar, extrairContasReceber, extrairCurvaAbc, extrairCurvaAbcStreaming, extrairEntradas, extrairVendedores, extrairPedidosPorHorario, extrairProjecaoPagamento, extrairOrcamentos, limitarDesdeOrcamentos, extrairFaturamentoMunicipio, inicioDoMes, extrairAuditoriaCodigoBarras, extrairAuditoriaNcm, extrairAuditoriaCustoPreco, extrairAuditoriaSemImpostoVenda } = require('./extractor');
 const { checkStateChanged, getLastSyncedAt, updateState, getFullSyncedResources, markResourcesFullSynced, getResyncApplied, markResyncApplied, checkSnapshotChanged, updateSnapshotHash, WINDOWED_RESOURCES } = require('./syncState');
 const { runDatabaseMigrations } = require('./migrations');
@@ -62,6 +64,20 @@ const EXTRATORES_AUDITORIA = [
   ['auditoriaSemImpostoVenda',  extrairAuditoriaSemImpostoVenda]
 ];
 
+// Vendas de hoje: os recursos do dia, só com a janela de hoje (`desde` = hoje). Vão
+// no começo de todo ciclo da hora cheia e nas rodadas leves depois do fechamento:
+// o servidor de algumas lojas desliga logo depois (Acre Rio ~18:05, no meio do ciclo
+// das 18:00; VILAR às 18:20) e as últimas vendas do dia só chegavam na manhã
+// seguinte, depois do resumo das 07:00. Ver enviarVendasDeHoje().
+// vendedores/pedidosHorario devolvem [] na falha de leitura (o extrator só loga):
+// cai em "sem venda" — não envia nem carimba, que é o certo para falha também.
+const EXTRATORES_HOJE = [
+  ['vendedores',     async (id, dia) => ({ rows: await extrairVendedores(id, dia), completo: true })],
+  ['pedidosHorario', async (id, dia) => ({ rows: await extrairPedidosPorHorario(id, dia), completo: true })],
+  ['curvaAbc',       (id, dia) => extrairCurvaAbc(id, dia, { silencioso: true })],
+  ['orcamentos',     (id, dia) => extrairOrcamentos(id, dia)]   // só com orcamentosEnabled
+];
+
 // Recursos com janela que só existem com o toggle da API ligado para o CNPJ
 // (`orcamentosEnabled` / `faturamentoMunicipioEnabled` no GET /companies).
 const RECURSOS_COM_TOGGLE = ['orcamentos', 'faturamentoMunicipio'];
@@ -97,6 +113,7 @@ const MOTIVO_SEM_API    = 'sem conexão com a API';
 const MOTIVO_ENVIO_LOTE = 'falha no envio de lotes';
 
 let isMotorRunning = false;
+let rodadaLeveEmAndamento = null;  // Promise da rodada leve em curso — o ciclo cheio espera por ela
 let timerRetentativa = null;  // no máximo UMA nova tentativa pendente
 let falhaPendente    = null;  // { motivo, desde, ciclos } — cadeia de ciclos falhos ainda não recuperada
 
@@ -261,6 +278,130 @@ async function sincronizarAuditoriaProdutos(cnpj, dataReferencia, opts = {}) {
   return resultado;
 }
 
+/**
+ * Vendas de hoje de UM CNPJ: cada recurso de EXTRATORES_HOJE com `desde` = hoje.
+ *
+ * - `syncMode: 'incremental'` + `desde` SEMPRE juntos: a API apaga e regrava só as
+ *   linhas com data >= desde. Sem o incremental, o staging de vendedores e
+ *   pedidosHorario apaga o CNPJ inteiro (liveDeleteScope na API) — por isso o meta
+ *   é montado aqui dentro, nunca recebido de fora.
+ * - Hash próprio por CNPJ e recurso (`hoje:<recurso>` em snapshotHashes) com o dia
+ *   dentro do hash: virou o dia, envia de novo mesmo com as mesmas linhas, e a chave
+ *   não cresce dia após dia. Carimba só com o envio OK; sem mudança, não manda.
+ * - Lista vazia (nenhuma venda ainda) ou extração falha: não envia, não carimba.
+ * - Não toca no estado do ciclo cheio (hash, lastSyncedAt, carga histórica).
+ *
+ * @param {string}  cnpj
+ * @param {number}  idEmpresa
+ * @param {boolean} orcamentosOn  toggle `orcamentosEnabled` do CNPJ
+ * @param {object}  opts  { hoje, sendFn, extratores } — p/ teste
+ * @returns {Promise<{enviados: string[], inalterados: string[], semVenda: string[], falhas: string[]}>}
+ */
+async function enviarVendasDeHoje(cnpj, idEmpresa, orcamentosOn, opts = {}) {
+  const {
+    hoje = hojeFormatado(),
+    sendFn = (payload) => enviarSync(payload, RAPIDO_POST),
+    extratores = EXTRATORES_HOJE
+  } = opts;
+  const meta = { dataReferencia: hoje, sourceVersion: SOURCE_VERSION, syncMode: 'incremental', desde: hoje };
+  const resultado = { enviados: [], inalterados: [], semVenda: [], falhas: [] };
+
+  for (const [campo, extrair] of extratores) {
+    if (campo === 'orcamentos' && !orcamentosOn) continue;
+
+    let rows = [];
+    let completo = false;
+    try {
+      ({ rows, completo } = await extrair(idEmpresa, hoje));
+    } catch (err) {
+      logError(`[Gabarito] [${cnpj}] Vendas de hoje: erro ao extrair ${campo}:`, err);
+    }
+    if (!completo) { resultado.falhas.push(campo); continue; }
+    if (!rows.length) { resultado.semVenda.push(campo); continue; }
+
+    const chave = `hoje:${campo}`;
+    const { changed, hash } = checkSnapshotChanged(cnpj, chave, { dia: hoje, rows });
+    if (!changed) { resultado.inalterados.push(campo); continue; }
+
+    if (await enviarRecurso(cnpj, meta, campo, rows, sendFn)) {
+      updateSnapshotHash(cnpj, chave, hash);
+      resultado.enviados.push(campo);
+    } else {
+      resultado.falhas.push(campo);
+    }
+  }
+  return resultado;
+}
+
+/**
+ * Vendas de hoje de todos os CNPJs, com UMA linha de log no fim — sem uma linha por
+ * recurso quando nada mudou. Ex.: "Rodada leve 18:10 — 2 CNPJ: enviados vendedores,
+ * pedidosHorario (12345678000190); inalterados 5; 1,4 s."
+ * @param {Record<string, number>} mapaCnpjId
+ * @param {Set<string>} orcamentosOnPara
+ * @param {string} rotulo
+ * @param {number} [inicio]  Date.now() do começo (o da rodada leve inclui o GET)
+ */
+async function passoVendasDeHoje(mapaCnpjId, orcamentosOnPara, rotulo, inicio = Date.now()) {
+  const enviados = [];
+  const falhas = [];
+  let inalterados = 0;
+  let semVenda = 0;
+  for (const [cnpj, idEmpresa] of Object.entries(mapaCnpjId)) {
+    const r = await enviarVendasDeHoje(cnpj, idEmpresa, orcamentosOnPara.has(cnpj));
+    if (r.enviados.length) enviados.push(`${r.enviados.join(', ')} (${cnpj})`);
+    if (r.falhas.length) falhas.push(`${r.falhas.join(', ')} (${cnpj})`);
+    inalterados += r.inalterados.length;
+    semVenda += r.semVenda.length;
+  }
+  const partes = [enviados.length ? `enviados ${enviados.join(' / ')}` : 'nada mudou', `inalterados ${inalterados}`];
+  if (semVenda) partes.push(`sem venda ${semVenda}`);
+  if (falhas.length) partes.push(`falhas ${falhas.join(' / ')}`);
+  const segundos = ((Date.now() - inicio) / 1000).toFixed(1).replace('.', ',');
+  (falhas.length ? logWarn : logInfo)(`[Gabarito] ${rotulo} — ${Object.keys(mapaCnpjId).length} CNPJ: ${partes.join('; ')}; ${segundos} s.`);
+}
+
+/**
+ * Rodada leve depois do fechamento: só o GET /companies (que também é o sinal de vida
+ * do Motor) e as vendas de hoje de todos os CNPJs. Uma tentativa, timeouts curtos;
+ * falhou, a próxima rodada (5 min depois) tenta de novo — não agenda nova tentativa.
+ * Ciclo cheio ou outra rodada em andamento → pula a vez.
+ * @param {string} horario  'HH:MM' do agendador (rótulo do log)
+ */
+async function rodadaLeve(horario) {
+  if (isMotorRunning || rodadaLeveEmAndamento) {
+    logInfo(`[Gabarito] Rodada leve ${horario} pulada — ${isMotorRunning ? 'ciclo cheio' : 'outra rodada leve'} em andamento.`);
+    return;
+  }
+  rodadaLeveEmAndamento = executarRodadaLeve(horario);
+  try {
+    await rodadaLeveEmAndamento;
+  } finally {
+    rodadaLeveEmAndamento = null;
+  }
+}
+
+async function executarRodadaLeve(horario) {
+  const inicio = Date.now();
+  const rotulo = `Rodada leve ${horario}`;
+  try {
+    const empresas = await buscarEmpresasAtivas(RAPIDO_GET);
+    if (empresas === null) {
+      logWarn(`[Gabarito] ${rotulo} — sem conexão com a API; fica para a próxima.`);
+      return;
+    }
+    if (!empresas.length) {
+      logInfo(`[Gabarito] ${rotulo} — nenhum CNPJ ativo.`);
+      return;
+    }
+    const mapaCnpjId = await mapearCnpjsParaIdEmpresa(empresas.map(e => e.cnpj), { silencioso: true });
+    const orcamentosOnPara = new Set(empresas.filter(e => e.orcamentosEnabled).map(e => e.cnpj));
+    await passoVendasDeHoje(mapaCnpjId, orcamentosOnPara, rotulo, inicio);
+  } catch (err) {
+    logError(`[Gabarito] ${rotulo} — erro inesperado:`, err);
+  }
+}
+
 async function runMotor() {
   if (isMotorRunning) {
     logWarn('[Gabarito] Ciclo anterior ainda em andamento. Ignorando este disparo.');
@@ -270,6 +411,12 @@ async function runMotor() {
   // Todo ciclo que começa (cron, boot ou a própria tentativa) substitui a
   // tentativa pendente: ele mesmo decide no fim se precisa de outra.
   cancelarRetentativa();
+  // O ciclo cheio nunca é pulado por causa de uma rodada leve: espera ela acabar
+  // (é curta — uma tentativa, timeouts de 15/30 s) e segue na mesma hora.
+  if (rodadaLeveEmAndamento) {
+    logInfo('[Gabarito] Ciclo da hora cheia aguardando a rodada leve em andamento terminar...');
+    await rodadaLeveEmAndamento.catch(() => {});
+  }
 
   const inicio = Date.now();
   const dataReferencia = hojeFormatado();
@@ -309,6 +456,15 @@ async function runMotor() {
 
     const mapaCnpjId = await mapearCnpjsParaIdEmpresa(cnpjsAtivos);
     ignorados = cnpjsAtivos.length - Object.keys(mapaCnpjId).length;
+
+    // Vendas de hoje primeiro: se o servidor desligar no meio do ciclo (Acre Rio
+    // ~18:05), o dia já chegou. Isolado: falha aqui não mexe no ciclo cheio, que
+    // manda tudo de novo logo abaixo com os retries de sempre.
+    try {
+      await passoVendasDeHoje(mapaCnpjId, orcamentosOnPara, 'Vendas de hoje (início do ciclo)');
+    } catch (err) {
+      logError('[Gabarito] Vendas de hoje (início do ciclo) — erro inesperado:', err);
+    }
 
     for (const [cnpj, idEmpresa] of Object.entries(mapaCnpjId)) {
       const lastSyncedAt      = getLastSyncedAt(cnpj);
@@ -862,20 +1018,36 @@ function encerrarCiclo(motivoFalha, erroInesperado) {
 
 // ── Bootstrap ───────────────────────────────────────────────────────────────────
 // Pulável com GABARITO_DISABLE_BOOTSTRAP=true para que testes possam requerer este
-// módulo (e usar enviarRecurso) sem subir o cron nem conectar no Firebird.
+// módulo (e usar enviarRecurso) sem subir o agendador nem conectar no Firebird.
 if (process.env.GABARITO_DISABLE_BOOTSTRAP !== 'true') {
-  const CRON_EXPR = process.env.GABARITO_CRON_MODE === 'test'
-    ? '* * * * *'
-    : `0 ${CRON_PRIMEIRA_HORA}-${CRON_ULTIMA_HORA} * * *`;
+  const modoTeste = process.env.GABARITO_CRON_MODE === 'test';
+  // Rodadas leves: padrão no código; escape hatch por env (lista de HH:MM, vazia desliga).
+  const semana = lerHorarios(process.env.GABARITO_RODADAS_LEVES, RODADAS_LEVES_PADRAO.semana);
+  const sabado = lerHorarios(process.env.GABARITO_RODADAS_LEVES_SABADO, RODADAS_LEVES_PADRAO.sabado);
+  for (const [env, r] of [['GABARITO_RODADAS_LEVES', semana], ['GABARITO_RODADAS_LEVES_SABADO', sabado]]) {
+    if (r.invalidos.length) logWarn(`[Gabarito] ${env}: horários inválidos ignorados: ${r.invalidos.join(', ')}.`);
+  }
 
-  cron.schedule(CRON_EXPR, () => {
-    logInfo(`[Gabarito] Cron disparado (${CRON_EXPR}).`);
-    runMotor();
+  const agendador = criarAgendador({
+    cfg: {
+      modoTeste,
+      primeiraHora: CRON_PRIMEIRA_HORA,
+      ultimaHora:   CRON_ULTIMA_HORA,
+      leves: { semana: semana.horarios, sabado: sabado.horarios }
+    },
+    aoCiclo: (h) => {
+      logInfo(`[Gabarito] Cron disparado (ciclo das ${horario(h)}).`);
+      runMotor();
+    },
+    aoLeve: (h) => rodadaLeve(horario(h))
   });
+  // O ciclo do boot cobre o que venceu nos últimos 2 min (não dispara em dobro).
+  if (process.env.GABARITO_RUN_ON_START === 'true') agendador.marcarVencidos();
+  agendador.iniciar();
 
-  logInfo(`[Gabarito] Motor registrado — cron: ${CRON_EXPR} (modo: ${process.env.GABARITO_CRON_MODE === 'test' ? 'TESTE - todo minuto' : 'PRODUCAO - 08h-22h a cada hora'}).`);
+  logInfo(`[Gabarito] Motor registrado — agendador: ${modoTeste ? 'TESTE - ciclo todo minuto' : `ciclo de hora em hora, ${CRON_PRIMEIRA_HORA}h-${CRON_ULTIMA_HORA}h`}; rodadas leves seg-sex ${semana.horarios.join(',') || 'desligadas'}; sáb ${sabado.horarios.join(',') || 'desligadas'}.`);
 
-  // Garante que a migração rode apenas UMA vez no boot (para preparar as views pro motor e pro cron)
+  // Garante que a migração rode apenas UMA vez no boot (para preparar as views pro motor e pro agendador)
   runDatabaseMigrations().then(() => {
     if (process.env.GABARITO_RUN_ON_START === 'true') {
       logInfo('[Gabarito] GABARITO_RUN_ON_START=true — executando motor agora...');
@@ -886,4 +1058,4 @@ if (process.env.GABARITO_DISABLE_BOOTSTRAP !== 'true') {
   });
 }
 
-module.exports = { enviarRecurso, recursosComJanela, precisaResync, sincronizarAuditoriaProdutos, proximaTentativa, proximoDisparoCron, runMotor };
+module.exports = { enviarRecurso, recursosComJanela, precisaResync, sincronizarAuditoriaProdutos, proximaTentativa, proximoDisparoCron, runMotor, rodadaLeve, enviarVendasDeHoje };

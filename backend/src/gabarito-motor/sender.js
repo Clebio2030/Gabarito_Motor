@@ -75,17 +75,20 @@ function resolverEspera(err) {
  * encerrado) → `[]`, como "sem CNPJ ativo": é resposta final, não falta de
  * conexão, e repetir a cada 15 min só geraria chamada sem proveito.
  *
+ * @param {{ tentativas?: number, timeoutMs?: number, silencioso?: boolean }} [opts]
+ *   rodada leve: 1 tentativa, 15 s, sem a linha "N CNPJ(s) ativo(s)" — ver RAPIDO_GET
  * @returns {Promise<Array<{ cnpj: string, orcamentosEnabled: boolean, faturamentoMunicipioEnabled: boolean, auditoriaProdutosEnabled: boolean, resyncToken: string|null }>|null>}
  */
-async function buscarEmpresasAtivas() {
+async function buscarEmpresasAtivas(opts = {}) {
+  const { tentativas = RETRY_ATTEMPTS, timeoutMs = 30_000, silencioso = false } = opts;
   const url = process.env.GABARITO_COMPANIES_URL ||
               'https://gabarito.csdigitalz.com.br/api/v1/companies';
 
-  for (let tentativa = 1; tentativa <= RETRY_ATTEMPTS; tentativa++) {
+  for (let tentativa = 1; tentativa <= tentativas; tentativa++) {
     try {
       const response = await axios.get(url, {
         headers: getHeaders(),
-        timeout: 30_000
+        timeout: timeoutMs
       });
 
       const lista  = Array.isArray(response.data) ? response.data : [];
@@ -99,16 +102,16 @@ async function buscarEmpresasAtivas() {
           resyncToken: (typeof c.resyncToken === 'string' && c.resyncToken.trim()) ? c.resyncToken.trim() : null
         }));
 
-      logInfo(`[Gabarito] ${ativos.length} CNPJ(s) ativo(s) recebidos da API.`);
+      if (!silencioso) logInfo(`[Gabarito] ${ativos.length} CNPJ(s) ativo(s) recebidos da API.`);
       return ativos;
 
     } catch (err) {
       const status = err.response?.status;
       const isServerError = !status || status >= 500; // inclui timeout (sem status)
 
-      if (isServerError && tentativa < RETRY_ATTEMPTS) {
+      if (isServerError && tentativa < tentativas) {
         const espera = resolverEspera(err);
-        logWarn(`[Gabarito] GET /companies retornou ${status || causaDeRede(err)}. Tentativa ${tentativa}/${RETRY_ATTEMPTS}. Aguardando ${espera / 1000}s...`);
+        logWarn(`[Gabarito] GET /companies retornou ${status || causaDeRede(err)}. Tentativa ${tentativa}/${tentativas}. Aguardando ${espera / 1000}s...`);
         await sleep(espera);
         continue;
       }
@@ -119,7 +122,7 @@ async function buscarEmpresasAtivas() {
       }
 
       const detalhe = err.response ? `HTTP ${status}: ${JSON.stringify(err.response.data)}` : `sem conexão com a API (${causaDeRede(err)})`;
-      logError(`[Gabarito] Falha definitiva no GET /companies (tentativa ${tentativa}/${RETRY_ATTEMPTS}): ${detalhe}`);
+      if (!silencioso) logError(`[Gabarito] Falha definitiva no GET /companies (tentativa ${tentativa}/${tentativas}): ${detalhe}`);
       return null;
     }
   }
@@ -141,17 +144,19 @@ async function buscarCnpjsAtivos() {
  * contagem que a API confirmou ter gravado por recurso (quando disponível), usada
  * para a verificação de integridade fim-a-fim da Fase 1.
  * @param {object} payload
+ * @param {{ tentativas?: number, timeoutMs?: number }} [opts]  vendas de hoje: 1 tentativa, 30 s — ver RAPIDO_POST
  * @returns {Promise<{ ok: boolean, persisted?: object }>}
  */
-async function enviarSync(payload) {
+async function enviarSync(payload, opts = {}) {
+  const { tentativas = RETRY_ATTEMPTS, timeoutMs = POST_TIMEOUT_MS } = opts;
   const url = process.env.GABARITO_API_URL ||
               'https://gabarito.csdigitalz.com.br/api/v1/sync';
 
-  for (let tentativa = 1; tentativa <= RETRY_ATTEMPTS; tentativa++) {
+  for (let tentativa = 1; tentativa <= tentativas; tentativa++) {
     try {
       const response = await axios.post(url, payload, {
         headers: getHeaders(),
-        timeout: POST_TIMEOUT_MS
+        timeout: timeoutMs
       });
 
       logInfo(`[Gabarito] POST /sync respondeu ${response.status} — OK.`);
@@ -167,19 +172,24 @@ async function enviarSync(payload) {
         && err.response.data.includes('nginx');
       const isServerError = !status || status >= 500 || isNginx400; // inclui timeout (sem status)
 
-      if (isServerError && tentativa < RETRY_ATTEMPTS) {
+      if (isServerError && tentativa < tentativas) {
         const espera = resolverEspera(err);
-        logWarn(`[Gabarito] POST /sync retornou ${status || 'timeout'}. Tentativa ${tentativa}/${RETRY_ATTEMPTS}. Aguardando ${espera / 1000}s...`);
+        logWarn(`[Gabarito] POST /sync retornou ${status || causaDeRede(err)}. Tentativa ${tentativa}/${tentativas}. Aguardando ${espera / 1000}s...`);
         await sleep(espera);
         continue;
       }
 
-      const detalhe = err.response ? `HTTP ${status}: ${JSON.stringify(err.response.data)}` : err.message;
-      logError(`[Gabarito] Falha definitiva no POST /sync (tentativa ${tentativa}/${RETRY_ATTEMPTS}): ${detalhe}`);
+      const detalhe = err.response ? `HTTP ${status}: ${JSON.stringify(err.response.data)}` : causaDeRede(err);
+      logError(`[Gabarito] Falha definitiva no POST /sync (tentativa ${tentativa}/${tentativas}): ${detalhe}`);
       return { ok: false };
     }
   }
   return { ok: false };
 }
 
-module.exports = { buscarEmpresasAtivas, buscarCnpjsAtivos, enviarSync };
+// Vendas de hoje (rodada leve e começo do ciclo): UMA tentativa com timeout curto —
+// falhou, a próxima rodada tenta de novo (e o ciclo cheio tem os retries de sempre).
+const RAPIDO_GET  = { tentativas: 1, timeoutMs: 15_000, silencioso: true };
+const RAPIDO_POST = { tentativas: 1, timeoutMs: 30_000 };
+
+module.exports = { buscarEmpresasAtivas, buscarCnpjsAtivos, enviarSync, RAPIDO_GET, RAPIDO_POST };

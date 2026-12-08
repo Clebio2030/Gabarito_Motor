@@ -1,6 +1,6 @@
 {
   "name": "gabarito",
-  "version": "1.14.1",
+  "version": "1.14.2",
   "description": "Integracao Gabarito em Node.js",
   "main": "src/server.js",
   "scripts": {

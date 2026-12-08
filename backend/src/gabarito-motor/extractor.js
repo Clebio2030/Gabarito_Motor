@@ -95,9 +95,10 @@ function readDateOnly(row, campo) {
  * cruzando a lista de CNPJs ativos com a view GABARITO_EMPRESAS.
  *
  * @param {string[]} cnpjsAtivos  Lista de CNPJs vindos da API Gabarito.
+ * @param {{ silencioso?: boolean }} [opts]  silencioso: não loga CNPJ ignorado (rodada leve: uma linha só)
  * @returns {Promise<Record<string,number>>}
  */
-async function mapearCnpjsParaIdEmpresa(cnpjsAtivos) {
+async function mapearCnpjsParaIdEmpresa(cnpjsAtivos, opts = {}) {
   const rows = await query('SELECT IDEMPRESA, TRIM(CGC) AS CGC FROM GABARITO_EMPRESAS');
 
   // Monta lookup normalizado: remove formatacao do CGC vindo do Firebird
@@ -113,7 +114,7 @@ async function mapearCnpjsParaIdEmpresa(cnpjsAtivos) {
     const chave = normalizarCnpj(cnpj);
     if (lookupFirebird[chave] !== undefined) {
       mapa[cnpj] = lookupFirebird[chave];
-    } else {
+    } else if (!opts.silencioso) {
       logWarn(`[Gabarito] CNPJ ${cnpj} nao encontrado na GABARITO_EMPRESAS — ignorando.`);
     }
   }
@@ -318,7 +319,7 @@ async function extrairContasReceber(idEmpresa) {
  * @param {number} idEmpresa
  * @returns {Promise<Array>}
  */
-async function extrairCurvaAbc(idEmpresa, desde) {
+async function extrairCurvaAbc(idEmpresa, desde, opts = {}) {
   // Mapas auxiliares carregados uma vez — independente do número de fatias anuais
   const mapaCodforn = {};
   try {
@@ -366,7 +367,8 @@ async function extrairCurvaAbc(idEmpresa, desde) {
   // Incremental (~2 meses): 1 iteração. Full (3 anos): 1 iteração por ano.
   // Se qualquer ano falhar, `completo=false` é retornado para que o motor
   // não salve o hash — garantindo retry automático no próximo ciclo.
-  const desdeDate = new Date(desde);
+  // Meia-noite LOCAL: new Date('AAAA-MM-DD') é meia-noite UTC (21h da véspera aqui).
+  const desdeDate = new Date(`${desde}T00:00:00`);
   const anoInicio = desdeDate.getFullYear();
   const anoAtual  = new Date().getFullYear();
   const allRows   = [];
@@ -382,7 +384,7 @@ async function extrairCurvaAbc(idEmpresa, desde) {
         `SELECT * FROM GABARITO_CURVA_ABC WHERE IDEMPRESA = ? AND DTSAIDA >= ? AND DTSAIDA < ? ORDER BY DTSAIDA`,
         [idEmpresa, inicioFatia, fimFatia]
       );
-      logInfo(`[Gabarito] GABARITO_CURVA_ABC IDEMPRESA=${idEmpresa} ano=${ano}: ${rows.length} registros`);
+      if (!opts.silencioso) logInfo(`[Gabarito] GABARITO_CURVA_ABC IDEMPRESA=${idEmpresa} ano=${ano}: ${rows.length} registros`);
     } catch (err) {
       logError(`[Gabarito] Erro ao consultar GABARITO_CURVA_ABC (IDEMPRESA=${idEmpresa}, ano=${ano}):`, err);
       completo = false;
@@ -525,7 +527,7 @@ async function extrairVendedores(idEmpresa, desde) {
   try {
     rows = await query(
       `SELECT * FROM GABARITO_VENDEDORES WHERE IDEMPRESA = ? AND DATA_VENDA >= ? ORDER BY DATA_VENDA`,
-      [idEmpresa, new Date(desde)]
+      [idEmpresa, new Date(`${desde}T00:00:00`)]   // meia-noite local
     );
   } catch (err) {
     logError(`[Gabarito] Erro ao consultar GABARITO_VENDEDORES (IDEMPRESA=${idEmpresa}):`, err);
@@ -577,7 +579,7 @@ async function extrairPedidosPorHorario(idEmpresa, desde) {
   try {
     rows = await query(
       `SELECT * FROM GABARITO_HORARIO WHERE IDEMPRESA = ? AND DTSAIDA >= ? ORDER BY DTSAIDA`,
-      [idEmpresa, new Date(desde)]
+      [idEmpresa, new Date(`${desde}T00:00:00`)]   // meia-noite local
     );
   } catch (err) {
     logError(`[Gabarito] Erro ao consultar GABARITO_HORARIO (IDEMPRESA=${idEmpresa}):`, err);
